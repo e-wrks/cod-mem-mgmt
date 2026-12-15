@@ -38,7 +38,7 @@ Suppose the caller has an existing best fare of 85. The frontier has found a far
 ```cod
 func keep_lower_fare(best:u64 in Result, candidate:const u64 in Search,
                      ceiling:const u64 in Timetable) -> ref u64 in Result
-    where {const owner Result, const owner Search, const owner Timetable} {
+    where [const owner Result, const owner Search, const owner Timetable] {
     if (candidate <= ceiling) {
         if (candidate < best) { best <- candidate }
     }
