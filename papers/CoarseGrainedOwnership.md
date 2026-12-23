@@ -1,14 +1,19 @@
 <a id="coarse-grained-ownership-for-relocatable-object-graphs"></a>
 <a id="which-references-survive-replacement-of-a-region"></a>
 <a id="choosing-which-allocations-retire-together"></a>
+<a id="memory-management-at-the-right-granularity--coarse-grained-ownership-tracking"></a>
 
-# Memory Management at the Right Granularity — Coarse-Grained Ownership Tracking
+# Coarse-Grained Ownership Tracking
 
 ## Abstract
 
-Which allocations can a program reclaim together when a call uses several lifetimes? CoD gives each graph an actual owner and lets a result borrow from a specified input owner. We trace a search whose result outlives its workspace and a replacement that ends previously valid loans. A fixed-window calculation shows how grouping by retirement time can turn the same 1,000 MB of free space into either 125 isolated holes or one usable span. Retaining the entire workspace for one small result shows the cost of too coarse a unit. The same owner boundaries let a program choose link widths and storage ceilings independently.
+How much ownership information can a program share across an object graph while still checking each use of a reference? We argue that a program can track responsibility for release at the scale of a whole graph while tracking access at the scale of an individual target. In CoD, one owner can retire a graph containing cycles and shared targets. A call can borrow from several such graphs and return a reference into just one, preserving the selected target, its owner and the permitted access.
+
+The distinction also gives the program a choice of where to set storage policy. Regions in one process can use different link widths and capacity limits. Within a region, several managers can reuse storage independently. We examine a mixed-width implementation, calculate how grouping changes fragmentation and give a counterexample in which a small result keeps an entire workspace alive. The lifetime guarantee alone cannot predict the memory saving.
 
 ## Start with the events that end a lifetime
+
+A useful test for grouping two objects is to ask when the application must be able to release one while keeping the other. Even one surviving result can keep the storage of an entire group in use.
 
 A railway service runs through many timetable revisions. The engineer importing a revision knows when the decoded records can go away. The routing engineer knows when a search frontier can go away. The client decides how long to keep an itinerary. Those are three useful answers to “when can we reclaim this memory?” Each answer can cover thousands of allocations.
 
@@ -169,6 +174,12 @@ The two layouts in the [fixed-window calculation](#how-1-gb-free-can-fail-a-10-m
 
 ## Conclusion
 
-The useful unit of reclamation is a set of objects whose users can identify a common retirement event. Expressing that event through an owner lets the checker follow a reference across calls and backing growth and reject its use after the actual owner ends. Selecting the destination owner of a result gives the caller control over how much data must survive the operation.
+**The unit of release can be much larger than the unit of access.** Thousands of objects can share one decision about when their graph retires. Two references into that graph can still name different cells, allow different operations or cease to be usable at different times. The owner establishes an outer lifetime bound. Each use still requires a valid selection and sufficient access.
 
-The storage benefit depends on how closely allocation groups follow those lifetimes and how the allocator reuses the released extents. Grouping can produce a large usable span, or keep mostly unused storage alive. A performance evaluation must therefore report both the capacity retained by live owners and the largest span the next request can use.
+A practical way to choose a boundary is to ask what must be free to change independently. If a small result must outlive a workspace, give it a surviving destination. If the result needs the original graph, transfer responsibility for that graph and account for all the storage it retains. The proposed widget design applies the same principle to an individual resource. Transferring an editor to a background collection lets the panel close and release its remaining children.
+
+**Allocation policy can vary within a single lifetime.** Several reuse managers can serve one graph. The production plan also lets one lexical scope own several resource collections whose backings grow independently. Sharing a release point therefore need not force every allocation through a single policy.
+
+Keeping these choices explicit makes their limits visible. Padding can absorb all the space saved by a narrower link. A ceiling bounds one region while the program controls how many regions remain live. In the fixed-window calculation, a 10 MB request succeeds in one layout and fails in the other even though both have 1,000 MB free.
+
+The open question for a long-running service is which boundaries best match its actual workload. Measure what remains live after each retirement event, how much usable space the allocator recovers and the cost of handing results across boundaries.
