@@ -191,6 +191,10 @@ Record total reusable bytes **and** the largest aligned span usable by the reque
 
 The two layouts in the [fixed-window calculation](#how-1-gb-free-can-fail-a-10-mb-request) can be reproduced by marking one cell per MB, assigning each cell its actual region, releasing the specified workspace owners as whole units, and counting adjacent free cells. That calculation checks the example's geometry. Evidence for a production CoD benefit must also show that the backing allocator honors the grouping, that the domain's retention events recur in real traces, and that fragmentation relief is worth any extra space held by long-lived owners.
 
+## Future work
+
+Can CoD statically check [destructive reuse](#coarse-grained-ownership-and-fine-grained-reuse) while preserving coarse-grained ownership for ordinary graphs? One direction is to give each eligible allocation an affine permission to offer its storage for reuse. The program could exercise that permission once or leave reclamation to the region. Even a single offer can be premature. A sound checker would also have to rule out later access to the displaced object through any alias, including a lexical reference saved for a deferred call.
+
 ## Conclusion
 
 **The unit of release can be much larger than the unit of access.** A thousand new links among objects that retire together add no new release obligations. A single result that must outlive those objects can justify a separate owner.
