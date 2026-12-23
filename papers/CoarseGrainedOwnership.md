@@ -172,6 +172,28 @@ Run the fare helper as the last step of a saved search. It returns a reference t
 
 Changing the result after the search distinguishes the returned loan from an independent fare value. If the plan lives in a graph, executable identity is stored by tag. Resolving that tag selects code. The invocation still has to supply the actual live owner for each borrowed input. [Executable identity](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#executable-identity-in-graph-nodes) · [Action receivers and image-local types](https://github.com/e-wrks/cod-effects/blob/8dd14fcd6d571993f6d51d3a8c7ef389eee37f28/applications/monad/protocol.md#image-local-type-references-across-two-cfe-executables)
 
+## Whole-graph relocation
+
+A local ownership transfer changes who must release the graph. Relocation changes its base address. CoD can move a timetable as a unit because each ordinary edge stores a byte offset into the same backing. If two routes reach a shared station at byte offset `d`, each stores `d`. At a different base both resolve to `new_base + d`. Shared targets and cycles survive without rewriting a single edge. This works when the [whole layout moves intact](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement). Moving the station alone would change its offset.
+
+The [native C model](../experiments/reuse/representation/README.md#relocation-and-metadata) copied the used portion of a 4 KiB image to a different address and recovered both reuse managers. The free lists retained their order, and an array in use still held 42.
+
+### Reopening a timetable from a DBMR
+
+The importer can build a timetable once and [publish](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#publishing-a-private-graph) the completed index as an immutable **disk-backed memory region (DBMR)**. After a restart, the routing service can map that version for reading and traverse the existing index. Each route already points to its stations, so the service can skip allocating stations and reconstructing the links between them.
+
+Two services can map the same file at different addresses. Each [open](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#dbmr-acquisition-modes) uses the correct link width, validates the image against the expected schema and gives the reader its own mapping and owner. A search can finish on revision A while new searches open B under a fresh name. Closing one mapping ends that reader’s loans. Other readers can finish independently.
+
+An unchanged offset can still lead a reader to misinterpret a field if the layout changes. The [compiler’s DBMR workload](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/workloads/level-2/declaration-identities/README.md#open-a-saved-desk) checks reopening at both link widths and rejects a change that swaps two fields while preserving both the record size and the type identity.
+
+### Sending a batch of searches in a network packet region
+
+A coordinator can send a batch of searches to a worker that already has the timetable. The **packet region** can contain several requests that point to one list of stations closed for maintenance. The sender includes the list once. Station keys and a revision identifier let the worker consult its local index, so the timetable itself can stay off the network.
+
+Under the [typed `chan` contract](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Concurrency.md#typed-messages), the packet is a self-contained ordinary region. The [network design](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ActorChannels.md#regional-transport-over-akcp) lets its bytes arrive in many pieces. The receiving Actor sees the complete validated region or nothing from that transmission. With compatible layouts, the worker follows each request’s offset from the received image’s base to the same list. It can release the entire batch after processing and keep the mapped timetable for the next batch.
+
+Relocation saves the receiver the work of rebuilding these links. [Packet framing and layout agreement](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/DomainLanguageDesign.md#dl-04) remain open design questions. The in-memory relocation experiment leaves network I/O, copying between hosts and validation costs unmeasured. An application that needs confirmation of delivery must also arrange a reply.
+
 ## Ownership granularity in Rust and CoD
 
 A timetable editor compares two versions of a station and prepares to retire revision A. If a route in revision B still needs the station from A, how much of A must survive?
@@ -186,7 +208,7 @@ Rust gives the programmer several choices. At the scale of one record, a caller 
 | How do nodes share a lifetime? | An enclosing value can [drop its owned fields](https://doc.rust-lang.org/reference/destructors.html) together. | The arena bounds the lifetime of all its nodes. | The graph retires as a unit. A [local transfer](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#payload-transfer-and-place-selection) passes responsibility for release to the new holder. |
 | What proves a common owner? | A shared lifetime can cover distinct allocations. | Two `&'a T` references can come from different arenas. | Repeating `in O` requires the same actual owner. |
 | Can growth move existing nodes? | Allocating another box leaves existing nodes in place. | [New chunks](https://docs.rs/typed-arena/2.0.2/src/typed_arena/lib.rs.html#550-562) leave earlier nodes in place. | Private backing can move while stored offsets stay valid. |
-| Can the whole graph relocate to a new base without rewriting links? | Native pointers still refer to the original allocations. | Ordinary references still refer to the original chunks. | Stored offsets remain valid when the whole image moves intact. |
+| Can the [whole graph relocate](#whole-graph-relocation)? | No built-in relocation. Libraries such as [`rkyv`](https://rkyv.org/architecture/relative-pointers.html) provide relative links in an archive. | No built-in relocation. One option is to store node indices in an [`rkyv` archive](#query-ergonomics-with-rkyv-and-cod). | The live graph already has relocatable links for DBMRs and compatible packet regions. |
 | How wide are links? | A box pointing to a sized node occupies one pointer. | References to sized nodes have [the platform’s pointer width](https://doc.rust-lang.org/reference/type-layout.html). | Each region selects [32- or 64-bit offsets](#mixing-32-bit-and-64-bit-links-in-one-program). |
 
 **Comparing the stations.** Rust can give both inputs a [common borrow lifetime](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html) covering the call. In CoD, the comparison can take independent owner parameters. Repeating an [owner parameter](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#binding-access-and-placement) would rule out this call when A and B occupy distinct regions.
@@ -195,12 +217,15 @@ Rust gives the programmer several choices. At the scale of one record, a caller 
 
 **Choosing compact links.** Rust’s [`petgraph::Graph`](https://docs.rs/petgraph/0.8.3/petgraph/graph/struct.Graph.html#graph-indices) uses `u32` indices by default and offers `usize` for larger graphs. The index type is part of the graph type. CoD selects the byte offset width at region construction. Two instances of the same schema can therefore use different link widths in one call.
 
-**Relocating a graph.** A local handoff can leave every byte in place. Relocation changes the base address. If two routes in B share a station at byte offset `d`, both links still resolve to `new_base + d`. Even a cycle needs no pointer repair. Rust’s [`rkyv`](https://rkyv.org/architecture/relative-pointers.html) uses relative pointers in its archive format. CoD uses [offsets from the region base](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement) in the live graph itself.
+### Query ergonomics with rkyv and CoD
 
-- **On disk.** Publish the timetable as an immutable [disk-backed memory region (DBMR)](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#dbmr-acquisition-modes). Two readers can map it at different addresses. Each opens it with the correct link width, validates the image and follows the unchanged links under its own owner.
-- **Over a network.** A typed [`chan`](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Concurrency.md#typed-messages) carries a self-contained ordinary region as a packet. With a compatible layout, the receiver can follow the packet’s internal links from its own base. It must receive and validate the complete region before exposing it to the Actor. [Wire framing and layout agreement](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/DomainLanguageDesign.md#dl-04) remain open design work.
+Consider the [catalog workload](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/workloads/level-2/native-saved-catalog-rows.cod). A query follows a row’s link to an array and reads its length. Can the importer and a later reader use the same query?
 
-The [native C model](../experiments/reuse/representation/README.md#relocation-and-metadata) copied the used portion of a 4 KiB image to a different address and recovered both reuse managers. This demonstrates relocation in memory. It leaves the cost of network transfer and validation unmeasured.
+**Rust with `rkyv`.** In the [standard derive example](https://docs.rs/rkyv/0.8.18/rkyv/fn.access.html), the writer derives `Archive` and `Serialize` and produces bytes with `to_bytes`. The reader uses `access` to validate and borrow the archived value directly. A corresponding `Row` would normally have a distinct [archived representation](https://rkyv.org/architecture/archive.html), `ArchivedRow`. The reader can inspect its fields without rebuilding a native row. To share a query written for `&Row`, the author can factor the operations it needs into a trait implemented by both types.
+
+**CoD with a DBMR.** The importer builds the row directly in the region’s relocatable layout. A readonly helper taking `ref row:const Row in O` under `const owner O` can read `row.rows.size` in both calls. Before publication the caller lends `draft.current`. After reopening it lends `opened.current`. The declared row type stays the same. Each call supplies its own actual owner and lifetime.
+
+The separate archive type lets a Rust author choose a representation tailored to readers. [`rkyv` 0.8.18](https://docs.rs/rkyv/0.8.18/rkyv/) supports shared pointers and defaults to acyclic structures. CoD accommodates cycles directly within one region. The convenience of a common row type depends on layout compatibility. An incompatible reader needs a [migration](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#migrating-a-dbmr-between-stable-branches).
 
 ## What a future checker and editor should explain
 
