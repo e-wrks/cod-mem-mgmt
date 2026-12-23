@@ -1,6 +1,6 @@
 # Reuse stage 2 native representation model
 
-The GCC optimized and ASan/UBSan executions passed on x86-64 Linux. This model uses the existing native region layout and address helpers on a 4 KiB owner image. The image holds root locators, two managers, their descriptor storage and the supplied payloads. The two managers hold links and extents relative to the image. The only absolute backing address is in the live native storage controller, which is recreated when the model moves. [Stage 2 contract](https://github.com/e-wrks/cod-lang/blob/main/design/ReuseImplementationPlan.md) · Native region helpers (planned `e-wrks/cod-seed`)
+The GCC optimized and ASan/UBSan executions passed on x86-64 Linux. This model uses the existing native region layout and address helpers on a 4 KiB owner image. The image holds root locators, two managers, their descriptor storage and the supplied payloads. The two managers hold links and extents relative to the image. Only the live controller retains the backing address. The model rebuilds it after relocation. [Manager placement](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ReuseImplementationPlan.md#required-manager-shape) · [Native region helpers](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/booter/shared/include/cod_region_storage.h)
 
 ## External offers and bounded construction
 
@@ -23,15 +23,15 @@ Registration requires one descriptor per owned offer, including those currently 
 
 ## Source delivery boundary
 
-Only the upstream alignment, minimum-block and pool-overhead queries are exercised. The model retains no upstream allocation or free-list code. A whole-offer descriptor can use the current region reserve/address helpers to resolve aligned subranges and needs no split or merge to serve this workload. An actual CoD consumer still needs a bounded erased extent preserving the selected field's owner and access, a fit that uses the actual type layout and array capacity, and construction at the fitted place with ordinary cleanup. The current native address helper checks an offset against the owner prefix. The caller supplies the selected field's provenance, exact bounds, type and placement permission. The qualified sources leave fit and placement spelling open. [Bounded fit](https://github.com/e-wrks/cod-lang/blob/main/design/RegionalOwnership.md#fitting-and-reusing-storage) · [Construction in reused storage](https://github.com/e-wrks/cod-lang/blob/main/design/ConstructionAndAcquisition.md#initialization-in-reused-storage)
+The model uses TLSF's alignment, minimum-block and pool-overhead queries. It implements its own descriptor lists. The native helper checks a subrange against the used prefix of the backing. A CoD caller must also establish the selected field's owner, access, bounds, layout and permission to initialize there. [Bounded fit](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#fitting-and-reusing-storage) · [Construction in reused storage](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ConstructionAndAcquisition.md#initialization-in-reused-storage)
 
-Use the whole-offer model to guide the first bounded CoD workload. Select a production structure when the vector's actual offers establish how often that whole-extent policy fits and when its per-offer storage matters. Reacquiring the model at a second base establishes this native representation property. Actual checked ownership, root binding, native CoD array layout and whole-region transfer remain workload obligations.
+The byte counts above describe native LP64 records, including the model's `size_t` offsets. CoD's [stored graph links](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement) have the width selected by their own graph. The [mixed-width comparison](../../../papers/CoarseGrainedOwnership.md#mixing-32-bit-and-64-bit-links-in-one-program) shows how this choice affects record size. Two managers in the image still move together. The model establishes no result about independent growth or cleanup of native resource collections.
 
 ## Reproduction
 
-CoD revision `500c78765e3db06b86af28e3e1b73d01e6984a29`. Upstream TLSF `deff9ab509341f264addbd3c8ada533678591905`. Linux 6.12.118+deb13-amd64 x86-64 and GCC 14.2.0 (Debian 14.2.0-19).
+Original CoD revision `500c78765e3db06b86af28e3e1b73d01e6984a29`. Upstream TLSF `deff9ab509341f264addbd3c8ada533678591905`. Linux 6.12.118+deb13-amd64 x86-64 and GCC 14.2.0 (Debian 14.2.0-19).
 
-Run these commands from the root of this repository with `COD_INCLUDE` set to the absolute directory containing the matching bootstrap `cod_region_storage.h` (planned `e-wrks/cod-seed`). They place the probe and generated files in a scratch directory.
+For a public replay, set `COD_INCLUDE` to the absolute path of `booter/shared/include` in [cod-seed at a11b07f](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/booter/shared/include/cod_region_storage.h). The optimized build reproduced the transcript below with this header and GCC 14.2.0 on x86-64 Linux. The original results below keep their own build provenance. Run the commands from the root of this repository.
 
 ```sh
 set -eu
