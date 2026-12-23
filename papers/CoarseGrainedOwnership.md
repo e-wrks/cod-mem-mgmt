@@ -1,15 +1,15 @@
 <a id="coarse-grained-ownership-for-relocatable-object-graphs"></a>
 <a id="which-references-survive-replacement-of-a-region"></a>
 <a id="choosing-which-allocations-retire-together"></a>
-<a id="memory-management-at-the-right-granularity--coarse-grained-ownership-tracking"></a>
+<a id="coarse-grained-ownership-tracking"></a>
 
-# Coarse-Grained Ownership Tracking
+# Memory Management at the Right Granularity — Coarse-Grained Ownership Tracking
 
 ## Abstract
 
-How much ownership information can a program share across an object graph while still checking each use of a reference? We argue that a program can track responsibility for release at the scale of a whole graph while tracking access at the scale of an individual target. In CoD, one owner can retire a graph containing cycles and shared targets. A call can borrow from several such graphs and return a reference into just one, preserving the selected target, its owner and the permitted access.
+A program can update a single field and later discard an entire object graph. How finely must a language track ownership to support both operations? We argue that ownership boundaries should follow the application’s need to release storage independently. In CoD, one owner can take responsibility for a graph with cycles and shared targets. The type system still checks which owner supports each borrow and what the borrower may do with the selected target. In our example, a call borrows from three graphs and returns a reference into the caller’s graph. A write through that reference still updates the original cell after the other two graphs retire.
 
-The distinction also gives the program a choice of where to set storage policy. Regions in one process can use different link widths and capacity limits. Within a region, several managers can reuse storage independently. We examine a mixed-width implementation, calculate how grouping changes fragmentation and give a counterexample in which a small result keeps an entire workspace alive. The lifetime guarantee alone cannot predict the memory saving.
+The same boundaries can guide allocation. In a fixed-window calculation, grouping objects by retirement time increases the largest reusable span from 8 MB to 1,000 MB without changing the total number of free bytes. Grouping objects with different lifetimes can also be costly. Taking ownership of a workspace to preserve one small result retains the entire workspace.
 
 ## Start with the events that end a lifetime
 
@@ -174,12 +174,10 @@ The two layouts in the [fixed-window calculation](#how-1-gb-free-can-fail-a-10-m
 
 ## Conclusion
 
-**The unit of release can be much larger than the unit of access.** Thousands of objects can share one decision about when their graph retires. Two references into that graph can still name different cells, allow different operations or cease to be usable at different times. The owner establishes an outer lifetime bound. Each use still requires a valid selection and sufficient access.
+**The unit of release can be much larger than the unit of access.** A thousand new links among objects that retire together add no new release obligations. A single result that must outlive those objects can justify a separate owner.
 
-A practical way to choose a boundary is to ask what must be free to change independently. If a small result must outlive a workspace, give it a surviving destination. If the result needs the original graph, transfer responsibility for that graph and account for all the storage it retains. The proposed widget design applies the same principle to an individual resource. Transferring an editor to a background collection lets the panel close and release its remaining children.
+At an interface, ask what the caller will still need after the operation ends. A caller that needs only a summary can supply a destination for it and let the workspace retire. A caller that needs to traverse the original graph must keep its owner live. Borrowing a reference into the graph grants access to a particular target without extending the graph’s lifetime.
 
-**Allocation policy can vary within a single lifetime.** Several reuse managers can serve one graph. The production plan also lets one lexical scope own several resource collections whose backings grow independently. Sharing a release point therefore need not force every allocation through a single policy.
+An ownership boundary also gives the program a place to choose a link width or set a capacity limit. Within that boundary, several collections can manage reuse independently. In the CoD implementation we examined, one call used graphs with 32-bit and 64-bit links together. Narrower links reduced one record from 24 bytes to 16. Padding kept the other at 16 bytes in both layouts.
 
-Keeping these choices explicit makes their limits visible. Padding can absorb all the space saved by a narrower link. A ceiling bounds one region while the program controls how many regions remain live. In the fixed-window calculation, a 10 MB request succeeds in one layout and fails in the other even though both have 1,000 MB free.
-
-The open question for a long-running service is which boundaries best match its actual workload. Measure what remains live after each retirement event, how much usable space the allocator recovers and the cost of handing results across boundaries.
+Whether a particular grouping saves memory in a long-running service remains an empirical question. At each retirement event, measure how much contiguous space the next request can use and how much storage the surviving owners retain for data the application no longer needs.
