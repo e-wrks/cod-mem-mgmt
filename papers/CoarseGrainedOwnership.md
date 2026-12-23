@@ -109,13 +109,6 @@ Several [reuse managers](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Bui
 
 A manager can record an offer in separate metadata or overwrite the old object with a free-list link. That first overwrite already constitutes [destructive reuse](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#fitting-and-reusing-storage). Under CoD v0.8.0 the author must ensure that no one subsequently accesses the displaced object through an old reference. Such an access has undefined behavior even if the region is still live.
 
-Both Rust and CoD can group storage for release. Their signatures express different facts about two borrowed inputs.
-
-| Question | Rust | CoD regional graphs |
-| --- | --- | --- |
-| How finely can a program control release? | A caller can [move out an eligible field](https://doc.rust-lang.org/rust-by-example/scope/move/partial_move.html) and keep it after the other fields drop. The [Rust compiler](https://rustc-dev-guide.rust-lang.org/memory.html) also groups data in arenas for a compilation. | A region releases a whole graph. A reuse manager can recycle individual allocations earlier. |
-| What do two inputs sharing a parameter guarantee? | A common [lifetime `'a`](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html) can cover borrows from separate allocations. | A repeated [owner `O`](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#binding-access-and-placement) requires the same actual owner. The inputs may select different targets. |
-
 ## A replacement with one observable boundary
 
 The [occupied-owner replacement design](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#replacing-an-occupied-region-owner) gives an editor one point at which to retire the old revision. A copy of its number survives the replacement.
@@ -178,6 +171,28 @@ An intrinsic region defaults to 32-bit links. `make region(64:UInt64 -> ptr_bits
 Run the fare helper as the last step of a saved search. It returns a reference to the caller’s result cell. At that point both the frontier cell and the result cell contain 80. Retiring the frontier distinguishes a receiver that kept the selected result from one that kept the candidate. A correct composition preserves the result owner and its original selection through forwarding. The receiver may live in a separate plan owner and take all three live roles as invocation arguments. Storing a cross-owner edge in the plan would violate the graph contract.
 
 Changing the result after the search distinguishes the returned loan from an independent fare value. If the plan lives in a graph, executable identity is stored by tag. Resolving that tag selects code. The invocation still has to supply the actual live owner for each borrowed input. [Executable identity](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#executable-identity-in-graph-nodes) · [Action receivers and image-local types](https://github.com/e-wrks/cod-effects/blob/8dd14fcd6d571993f6d51d3a8c7ef389eee37f28/applications/monad/protocol.md#image-local-type-references-across-two-cfe-executables)
+
+## Ownership granularity in Rust and CoD
+
+A timetable editor compares two versions of a station and prepares to retire revision A. If a route in revision B still needs the station from A, how much of A must survive?
+
+Rust gives the programmer several choices. At the scale of one record, a caller can [move out an eligible field](https://doc.rust-lang.org/rust-by-example/scope/move/partial_move.html) and keep it after the remaining fields drop. At the scale of a compilation, the [Rust compiler](https://rustc-dev-guide.rust-lang.org/memory.html) groups interned types in long-lived arenas. The table uses [`typed-arena` 2.0.2](https://docs.rs/typed-arena/2.0.2/typed_arena/) as one concrete arena design.
+
+| Question | Rust with `Box` or `Rc` | Rust with `typed-arena` | CoD regional graph |
+| --- | --- | --- | --- |
+| Who owns a node? | One [`Box`](https://doc.rust-lang.org/std/boxed/index.html) or a set of strong [`Rc`](https://doc.rust-lang.org/std/rc/) pointers | An arena of nodes of one type | A region that can hold many node types |
+| What triggers reclamation? | Dropping the box or the last strong `Rc` drops the value. | Dropping the arena destroys its remaining values. | Releasing the region returns the backing. [Reuse](#coarse-grained-ownership-and-fine-grained-reuse) can happen earlier. |
+| What happens to cycles? | Strong `Rc` cycles retain values. A `Weak` link can break the cycle. | Borrowed links can form cycles within the arena. | Cyclic links add no release obligations. |
+| How do nodes share a lifetime? | An enclosing value can [drop its owned fields](https://doc.rust-lang.org/reference/destructors.html) together. | The arena bounds the lifetime of all its nodes. | One release decision covers the graph, even across ownership transfer. |
+| What proves a common owner? | A shared lifetime can cover distinct allocations. | Two `&'a T` references can come from different arenas. | Repeating `in O` requires the same actual owner. |
+| Can growth move existing nodes? | Allocating another box leaves existing nodes in place. | [New chunks](https://docs.rs/typed-arena/2.0.2/src/typed_arena/lib.rs.html#550-562) leave earlier nodes in place. | Private backing can move while stored offsets stay valid. |
+| How wide are links? | A box pointing to a sized node occupies one pointer. | References to sized nodes have [the platform’s pointer width](https://doc.rust-lang.org/reference/type-layout.html). | Each region selects [32- or 64-bit offsets](#mixing-32-bit-and-64-bit-links-in-one-program). |
+
+**Comparing the stations.** Rust can give both inputs a [common borrow lifetime](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html) covering the call. In CoD, the comparison can take independent owner parameters. Repeating an [owner parameter](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#binding-access-and-placement) would rule out this call when A and B occupy distinct regions.
+
+**Keeping the station.** If the station is independently owned through `Rc`, the route can clone that pointer. The station and anything it owns survive. The editor can release the rest of A. A reference borrowed from A’s arena cannot serve the route after the arena is dropped. In CoD, an ordinary [stored edge](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement) in B must already select a target in B, even while A is live. The editor can resolve a key in B or copy the historical details it needs. Continued access to the original station requires keeping its region live.
+
+**Choosing compact links.** Rust’s [`petgraph::Graph`](https://docs.rs/petgraph/0.8.3/petgraph/graph/struct.Graph.html#graph-indices) uses `u32` indices by default and offers `usize` for larger graphs. The index type is part of the graph type. CoD selects the byte offset width at region construction. Two instances of the same schema can therefore use different link widths in one call.
 
 ## What a future checker and editor should explain
 
