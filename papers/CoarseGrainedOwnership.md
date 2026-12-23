@@ -9,7 +9,7 @@
 
 A program can update a single field and later discard an entire object graph. How finely must a language track ownership to support both operations? We argue that ownership boundaries should follow the application’s need to release storage independently. In CoD, one owner can take responsibility for a graph with cycles and shared targets. The type system still checks which owner supports each borrow and what the borrower may do with the selected target. In our example, a call borrows from three graphs and returns a reference into the caller’s graph. A write through that reference still updates the original cell after the other two graphs retire.
 
-The same boundaries can guide allocation. In a fixed-window calculation, grouping objects by retirement time increases the largest reusable span from 8 MB to 1,000 MB without changing the total number of free bytes. Grouping objects with different lifetimes can also be costly. Taking ownership of a workspace to preserve one small result retains the entire workspace.
+Individual allocations can be reused while their region stays live. Grouping also affects fragmentation. In a fixed-window calculation, grouping objects by retirement time increases the largest reusable span from 8 MB to 1,000 MB without changing the total number of free bytes. Grouping objects with different lifetimes can also be costly. Taking ownership of a workspace to preserve one small result retains the entire workspace.
 
 ## Start with the events that end a lifetime
 
@@ -89,13 +89,32 @@ The service now wants an audit summary after an import finishes. Let W be the lo
 
 These two interfaces give different costs. With a separately owned summary, the workspace can be reclaimed on schedule. With an owning graph result, its entire backing remains assigned to W until the holder releases it, however few fields the auditor reads. The old and new railway revisions likewise both require space while a replacement is constructed from a still-live original. A service sizing for this workload should budget for that overlap. In measurements of other region allocators, Berger, Zorn and McKinley found that keeping a region until the end of a phase can materially increase memory consumption. In CoD the design question is which owner the application chooses for each result. [*Reconsidering Custom Memory Allocation*](https://doi.org/10.1145/582419.582421)
 
-Storage can also be reused before its owner retires. An ordinary allocating collection retains its chosen reuse manager across growth, even if the root later names a different manager. The manager’s persistent metadata and the extents it manages belong to the same actual owner. Multiple managers can serve one backing. Returning an extent for reuse there leaves the region live. [Manager selection](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/BuiltinModules.md#manager-selection-and-field-policy)
-
 ### When a resource outlives its container
 
 The [production widget plan](https://github.com/e-wrks/cod-lang/blob/930e1916d3daab008321770857a357c8f0985de6/design/ProductionWidgetOwnership.md#independent-backing-for-each-collection) illustrates a limit of grouping. An editor moved to a background dictionary must survive the closing of its panel. The panel releases its remaining subtree. Transferring the editor passes its one disposal obligation to the dictionary. Dropping an owning removal result instead disposes the editor.
 
 Each independently constructed `here_vector`, `here_set` or `here_dict` would grow and release its backing independently of sibling collections and the graph holding editor state. They may share an allocator. A fixed-size lexical view follows the collection across growth without acquiring a cleanup obligation. On scope exit the owning collection disposes its remaining members before releasing its backing. The actual Application must remain live through disposal. This plan concerns the future `e-wrks/cod` compiler and libraries only. The [native reuse experiments](../experiments/reuse/README.md) study managers inside one backing.
+
+## Coarse-grained ownership and fine-grained reuse
+
+What should the importer do with its 10 MB output buffer once the last reader has finished? The answer depends on who needs the space next.
+
+- **Release it with the rest of the work.** If the buffer and the other output data retire together, they can share a region.
+- **Reuse it within a live region.** If the importer regularly needs another buffer, it can offer the old storage to a reuse manager through `.spare`. A later request that fits can use those bytes. The region still holds the capacity.
+- **Release it independently.** A dedicated `own region` lets the importer return the buffer’s backing to the allocator while the catalog stays live. The importer can lend access while the buffer lives. An ordinary stored edge from another region cannot point into it. [Regional edges](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement)
+
+Several [reuse managers](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/BuiltinModules.md#manager-selection-and-field-policy) can serve one backing. Each manager’s persistent metadata and the storage it manages belong to the same actual owner. An allocating collection keeps its selected manager across growth, even if the root later names another. In the [native C experiment](../experiments/reuse/README.md#inputs-and-observations), one manager exhausted its pool while another could still allocate. Both shared a single backing allocation and release.
+
+**Which bytes may the manager repurpose?** A [deque pop](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/libraries/Collections.md#detached-deque-items-and-vector-slot-loans) detaches a link and returns a reference to a separate item slot. The next push may reuse the link while the caller still reads the item. The caller may offer the item separately once its uses end.
+
+A manager can record an offer in separate metadata or overwrite the old object with a free-list link. That first overwrite already constitutes [destructive reuse](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#fitting-and-reusing-storage). Under CoD v0.8.0 the author must ensure that no one subsequently accesses the displaced object through an old reference. Such an access has undefined behavior even if the region is still live.
+
+Both Rust and CoD can group storage for release. Their signatures express different facts about two borrowed inputs.
+
+| Question | Rust | CoD regional graphs |
+| --- | --- | --- |
+| How finely can a program control release? | A caller can [move out an eligible field](https://doc.rust-lang.org/rust-by-example/scope/move/partial_move.html) and keep it after the other fields drop. The [Rust compiler](https://rustc-dev-guide.rust-lang.org/memory.html) also groups data in arenas for a compilation. | A region releases a whole graph. A reuse manager can recycle individual allocations earlier. |
+| What do two inputs sharing a parameter guarantee? | A common [lifetime `'a`](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html) can cover borrows from separate allocations. | A repeated [owner `O`](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#binding-access-and-placement) requires the same actual owner. The inputs may select different targets. |
 
 ## A replacement with one observable boundary
 
@@ -178,6 +197,6 @@ The two layouts in the [fixed-window calculation](#how-1-gb-free-can-fail-a-10-m
 
 At an interface, ask what the caller will still need after the operation ends. A caller that needs only a summary can supply a destination for it and let the workspace retire. A caller that needs to traverse the original graph must keep its owner live. Borrowing a reference into the graph grants access to a particular target without extending the graph’s lifetime.
 
-An ownership boundary also gives the program a place to choose a link width or set a capacity limit. Within that boundary, several collections can manage reuse independently. In the CoD implementation we examined, one call used graphs with 32-bit and 64-bit links together. Narrower links reduced one record from 24 bytes to 16. Padding kept the other at 16 bytes in both layouts.
+An ownership boundary also gives the program a place to choose a link width or set a capacity limit. Within that boundary, a manager can recycle individual allocations. The program must still establish when the last use of each displaced object has ended. In the CoD implementation we examined, one call used graphs with 32-bit and 64-bit links together. Narrower links reduced one record from 24 bytes to 16. Padding kept the other at 16 bytes in both layouts.
 
 Whether a particular grouping saves memory in a long-running service remains an empirical question. At each retirement event, measure how much contiguous space the next request can use and how much storage the surviving owners retain for data the application no longer needs.
