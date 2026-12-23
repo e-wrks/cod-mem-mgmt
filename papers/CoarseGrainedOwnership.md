@@ -49,7 +49,7 @@ func keep_lower_fare(ref best:UInt64 in Result, candidate:const UInt64 in Search
 }
 ```
 
-The caller gets a view of its own cell, now holding 80. It can use the view after the frontier retires and, for this scalar result, after the timetable retires too. Returning `candidate` in place of `best` cannot satisfy this helper's `in Result` contract for independently acquired owners. Here both cells contain 80. Writing 81 through the returned reference after the search retires should change the caller’s original cell.
+The caller gets a view of its own cell, now holding 80. It can use the view after the frontier retires and, for this scalar result, after the timetable retires too. Returning `candidate` in place of `best` cannot satisfy this helper's `in Result` contract for independently acquired owners. Here both cells contain 80. Writing 81 through the returned reference after the search retires updates the caller’s original cell.
 
 Using the same owner parameter for two inputs requires the same actual owner. Distinct binders allow independently acquired owners and also permit the same owner where access allows it. A `const owner` supplies no allocation authority. Writing to the existing writable `best` cell needs none. [Declaration clauses](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Calls.md#declaration-and-call-clauses) · [Owner and target access](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#owner-constness-and-allocation)
 
@@ -87,13 +87,13 @@ The service now wants an audit summary after an import finishes. Let W be the lo
 | Totals and station keys for a report | Construct the summary in A, or copy its eligible scalar fields into A while W is live. Release W at the end of the import. | A view into A, for as long as its actual owner remains live and accessible. |
 | Inspection of the original decoded graph | Transfer ownership of the whole workspace through an owning result, or keep W under a holder whose lifetime spans the inspection. | Views into the original graph under that live owner. The holder is responsible for the whole region and its eventual release. |
 
-These two interfaces give different costs. With a separately owned summary, the workspace can be reclaimed on schedule. With an owning graph result, its entire backing remains assigned to W until the holder releases it, however few fields the auditor reads. The old and new railway revisions likewise both require space while a replacement is constructed from a still-live original. A service sizing for this workload should budget for that overlap. In measurements of other region allocators, Berger, Zorn and McKinley found that keeping a region until the end of a phase can materially increase memory consumption. In CoD the design question is which owner the application chooses for each result. [*Reconsidering Custom Memory Allocation*](https://doi.org/10.1145/582419.582421)
+These two interfaces give different costs. With a separately owned summary, the workspace can be reclaimed on schedule. With an owning graph result, the holder retains the entire backing of W until release, however few fields the auditor reads.[^owning-result] The old and new railway revisions likewise both require space while a replacement is constructed from a still-live original. A service sizing for this workload should budget for that overlap. In measurements of other region allocators, Berger, Zorn and McKinley found that keeping a region until the end of a phase can materially increase memory consumption. In CoD the design question is which owner the application chooses for each result. [*Reconsidering Custom Memory Allocation*](https://doi.org/10.1145/582419.582421)
 
 ### When a resource outlives its container
 
 The [production widget plan](https://github.com/e-wrks/cod-lang/blob/930e1916d3daab008321770857a357c8f0985de6/design/ProductionWidgetOwnership.md#independent-backing-for-each-collection) illustrates a limit of grouping. An editor moved to a background dictionary must survive the closing of its panel. The panel releases its remaining subtree. Transferring the editor passes its one disposal obligation to the dictionary. Dropping an owning removal result instead disposes the editor.
 
-Each independently constructed `here_vector`, `here_set` or `here_dict` would grow and release its backing independently of sibling collections and the graph holding editor state. They may share an allocator. A fixed-size lexical view follows the collection across growth without acquiring a cleanup obligation. On scope exit the owning collection disposes its remaining members before releasing its backing. The actual Application must remain live through disposal. This plan concerns the future `e-wrks/cod` compiler and libraries only. The [native reuse experiments](../experiments/reuse/README.md) study managers inside one backing.
+Under this plan, each `here_vector`, `here_set` or `here_dict` that the application constructs has its own backing. It can grow and release that backing independently of sibling collections and the graph holding editor state. They may share an allocator. A fixed-size lexical view follows the collection across growth without acquiring a cleanup obligation. On scope exit the owning collection disposes its remaining members before releasing its backing. The Application must remain live through disposal.[^widgets]
 
 ## Coarse-grained ownership and fine-grained reuse
 
@@ -105,13 +105,13 @@ What should the importer do with its 10 MB output buffer once the last reader ha
 
 Several [reuse managers](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/BuiltinModules.md#manager-selection-and-field-policy) can serve one backing. Each manager’s persistent metadata and the storage it manages belong to the same actual owner. An allocating collection keeps its selected manager across growth, even if the root later names another. In the [native C experiment](../experiments/reuse/README.md#inputs-and-observations), one manager exhausted its pool while another could still allocate. Both shared a single backing allocation and release.
 
-**Which bytes may the manager repurpose?** A [deque pop](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/libraries/Collections.md#detached-deque-items-and-vector-slot-loans) detaches a link and returns a reference to a separate item slot. The next push may reuse the link while the caller still reads the item. The caller may offer the item separately once its uses end.
+**Which bytes may the manager repurpose?** A [deque pop](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/libraries/Collections.md#detached-deque-items-and-vector-slot-loans) detaches a link and returns a reference to a separate item slot. The next push may reuse the link while the caller still reads the item. The caller may offer the item separately once its uses end. The item type’s field policy determines which children to offer with it.[^reuse]
 
 A manager can record an offer in separate metadata or overwrite the old object with a free-list link. That first overwrite already constitutes [destructive reuse](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#fitting-and-reusing-storage). Under CoD v0.8.0 the author must ensure that no one subsequently accesses the displaced object through an old reference. Such an access has undefined behavior even if the region is still live.
 
 ## A replacement with one observable boundary
 
-The [occupied-owner replacement design](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#replacing-an-occupied-region-owner) gives an editor one point at which to retire the old revision. A copy of its number survives the replacement.
+When the timetable editor [replaces the region held by `r`](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#replacing-an-occupied-region-owner), the old revision stays live while the editor reads its number to construct the next one. The editor needs a copy of that number to compute the difference after replacement.[^replacement]
 
 ```cod
 region Revision { number:UInt64 }
@@ -128,9 +128,13 @@ proc advance() -> UInt64 {
 }
 ```
 
-The intended result is 1. The right-hand side reads 7 through `prior` while the original region is live. Successful delivery into `r` releases that region once and installs the new one with value 8. A later `return current - prior` must be rejected. Failure before delivery leaves the old region live if evaluation only borrowed it. A call that has already consumed the region has a different failure boundary.
+On success, `advance()` returns 1. The right-hand side reads 7 through `prior`. Delivery into `r` releases the old region exactly once and installs the new region with number 8. The value in `saved` remains 7. Writing `return current - prior` instead would require a read from the retired region, so the compiler must reject it.
 
-This example states the design. At [cod-seed a11b07f](https://github.com/e-wrks/cod-seed/commit/a11b07f1c5dc340d33bdd56b2e7dfdded577753e), the first and rebuilt booters both reported the replacement at `r <-` outside their supported profile. A variant with two separate holders gave 1 while keeping both owners live. It checks only the arithmetic.
+If construction fails before delivery, the original region and its loans remain live because this right-hand side only borrows it. A call that consumes the original region during evaluation ends the caller’s ownership at call entry, even if the call later fails.
+
+<a id="what-a-future-checker-and-editor-should-explain"></a>
+
+The original region must remain live on every path reaching a read of `prior`. If just one branch replaces `r`, an unconditional read after the branches rejoin is invalid. The same rule applies when a [deferred call](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/ResultsAndCleanup.md#deferred-registration-and-execution) runs. Registering the call while `prior` is valid cannot extend the loan past replacement.
 
 ## Follow the selection through a graph edit
 
@@ -190,7 +194,7 @@ An unchanged offset can still lead a reader to misinterpret a field if the layou
 
 A coordinator can send a batch of searches to a worker that already has the timetable. The **packet region** can contain several requests that point to one list of stations closed for maintenance. The sender includes the list once. Station keys and a revision identifier let the worker consult its local index, so the timetable itself can stay off the network.
 
-Under the [typed `chan` contract](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Concurrency.md#typed-messages), the packet is a self-contained ordinary region. The [network design](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ActorChannels.md#regional-transport-over-akcp) lets its bytes arrive in many pieces. The receiving Actor sees the complete validated region or nothing from that transmission. With compatible layouts, the worker follows each request’s offset from the received image’s base to the same list. It can release the entire batch after processing and keep the mapped timetable for the next batch.
+Under the [typed `chan` contract](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Concurrency.md#typed-messages), the packet is a self-contained ordinary region. The [network design](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ActorChannels.md#regional-transport-over-akcp) lets its bytes arrive in many pieces.[^packet] The receiving Actor sees the complete validated region or nothing from that transmission. With compatible layouts, the worker follows each request’s offset from the received image’s base to the same list. It can release the entire batch after processing and keep the mapped timetable for the next batch.
 
 Relocation saves the receiver the work of rebuilding these links. [Packet framing and layout agreement](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/DomainLanguageDesign.md#dl-04) remain open design questions. The in-memory relocation experiment leaves network I/O, copying between hosts and validation costs unmeasured. An application that needs confirmation of delivery must also arrange a reply.
 
@@ -225,11 +229,7 @@ Consider the [catalog workload](https://github.com/e-wrks/cod-seed/blob/a11b07f1
 
 **CoD with a DBMR.** The importer builds the row directly in the region’s relocatable layout. A readonly helper taking `ref row:const Row in O` under `const owner O` can read `row.rows.size` in both calls. Before publication the caller lends `draft.current`. After reopening it lends `opened.current`. The declared row type stays the same. Each call supplies its own actual owner and lifetime.
 
-The separate archive type lets a Rust author choose a representation tailored to readers. [`rkyv` 0.8.18](https://docs.rs/rkyv/0.8.18/rkyv/) supports shared pointers and defaults to acyclic structures. CoD accommodates cycles directly within one region. The convenience of a common row type depends on layout compatibility. An incompatible reader needs a [migration](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#migrating-a-dbmr-between-stable-branches).
-
-## What a future checker and editor should explain
-
-When replacement occurs on one branch, a later use of the old view needs its owner to survive on every path reaching that use. A deferred action needs the same evidence when it actually runs. An editor can explain a rejection by showing the binding that selected the owner, the operation that ended it and the subsequent attempt to read. A developer can then decide whether the action requires the old revision, an independent copy, or a fresh lookup in the current revision.
+The separate archive type lets a Rust author choose a representation tailored to readers. [`rkyv` 0.8.18](https://docs.rs/rkyv/0.8.18/rkyv/) supports shared pointers and defaults to acyclic structures. CoD accommodates cycles directly within one region. The convenience of a common row type depends on layout compatibility. If the layout changes incompatibly, a [migration](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#migrating-a-dbmr-between-stable-branches) can read the old schema and publish a new image.[^migration]
 
 ## How to evaluate a long-running service
 
@@ -252,3 +252,15 @@ At an interface, ask what the caller will still need after the operation ends. A
 An ownership boundary also gives the program a place to choose a link width or set a capacity limit. Within that boundary, a manager can recycle individual allocations. The program must still establish when the last use of each displaced object has ended. In the CoD implementation we examined, one call used graphs with 32-bit and 64-bit links together. Narrower links reduced one record from 24 bytes to 16. Padding kept the other at 16 bytes in both layouts.
 
 Whether a particular grouping saves memory in a long-running service remains an empirical question. At each retirement event, measure how much contiguous space the next request can use and how much storage the surviving owners retain for data the application no longer needs.
+
+[^owning-result]: **Returning a region.** The [compiler profile at `cod-seed` a11b07f](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/booter/docs/CompilerPipeline.md#bounded-regional-array-fit) covers transfer to a fresh local holder and selected consuming calls. Returning the workspace as an owning result falls outside that profile.
+
+[^widgets]: **Lexical resource collections.** The [widget plan](https://github.com/e-wrks/cod-lang/blob/930e1916d3daab008321770857a357c8f0985de6/design/ProductionWidgetOwnership.md) targets the production compiler and libraries. It adds no syntax to CoD v0.8.0 and excludes the seed and booter.
+
+[^reuse]: **Reuse policies.** The [bootstrap workloads](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/BackingAndConstruction.md#implementation-and-limits) cover manager rebinding and reuse of detached deque links. The [booter profile](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/booter/docs/CompilerPipeline.md#bounded-regional-array-fit) leaves general recursive traversal by `.spare` open.
+
+[^replacement]: **Replacing a live region.** Both booters at [`cod-seed` a11b07f](https://github.com/e-wrks/cod-seed/commit/a11b07f1c5dc340d33bdd56b2e7dfdded577753e) rejected the valid `advance()` at `r <-` as unsupported. That result says nothing about detecting a later use of `prior`. A control using two separate holders returned 1 with both regions live, verifying only the arithmetic. The [compiler design](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/BackingAndConstruction.md#checking-a-change-of-holder) distinguishes replacing the region from transferring the same region to another holder.
+
+[^packet]: **Packet regions.** Swarm execution and typed network channels belong to the [production compiler plan](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/BootstrapAndProduction.md#agreed-production-direction). The network transport remains open. The examples here establish no network performance result.
+
+[^migration]: **DBMR migration.** The [bootstrap reader](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/StoredGraphs.md#implementation-and-limits) checks compatible layouts and selected saved actions. Resolving two stable branches in one migration program is production toolchain work.
