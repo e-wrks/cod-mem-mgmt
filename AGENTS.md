@@ -28,3 +28,26 @@ with another application.
 For example, distinguish what the owner proves about reference lifetime from
 what an allocation policy can achieve for a particular workload. Label worked
 allocation traces, measurements and hypotheses separately.
+
+## Preparing papers and releases
+
+- Keep the paper focused on the question, prior work, assumptions, derivations,
+  proofs and limits. Put worked examples, diagnostics, detailed design choices
+  and measurement advice in the [product guide](docs/ManagingMemory.md).
+  Maintain incoming links when moving sections.
+- Follow the [arXiv preflight checklist](docs/ArxivPreflight.md) and recheck
+  the official guidance it links before preparing a submission. Verify the
+  human byline, references, public evidence links, significant AI disclosure
+  and title and abstract metadata. Keep author decisions explicit.
+- Prefer portable GitHub Markdown and inspect the rendered math and tables.
+  Correct PDF rendering is mandatory. Use grayscale only, embedded outline
+  fonts, searchable text, single spacing, 10–14 point type and at least
+  one inch of clear margin. Render and inspect every page, check text
+  extraction and verify links and PDF properties.
+- Keep release binaries outside Git. Build from the tagged source and check
+  the uploaded GitHub assets against the local files. Keep review notes,
+  examples and GitHub archives separate from arXiv upload files.
+- GitHub publication does not authorize an arXiv upload or submission.
+  Wait for explicit authorization for arXiv. Use the submission route
+  appropriate to the actual build pipeline, confirm rights and license
+  with the author and inspect arXiv’s processed preview before submitting.

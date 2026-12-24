@@ -1,0 +1,32 @@
+using symbol "std:io" @print
+region Cell { value:UInt64 }
+
+func keep_lower_fare(ref best:UInt64 in Result,
+                     candidate:const UInt64 in Search,
+                     ceiling:const UInt64 in Timetable)
+    -> ref UInt64 in Result
+    ∀[const owner Result, const owner Search,
+      const owner Timetable] {
+    if (candidate <= ceiling && candidate < best) {
+        best <- candidate
+    }
+    return best
+}
+
+func search(ref best:UInt64 in R) -> ref UInt64 in R
+    ∀[const owner R] {
+    own region s:Cell <- make region { value <- 80 }
+    own region t:Cell <- make region { value <- 90 }
+    return keep_lower_fare(best, s.value, t.value)
+}
+
+proc check() -> void {
+    own region r:Cell <- make region { value <- 85 }
+    ref answer = search(r.value)
+    assert answer == 80 && r.value == 80
+    behave @print(answer)
+    answer <- 81
+    assert r.value == 81
+    behave @print(r.value)
+}
+check();

@@ -5,262 +5,127 @@
 
 # Memory Management at the Right Granularity — Coarse-Grained Ownership Tracking
 
+Compl Yue
+
 ## Abstract
 
-A program can update a single field and later discard an entire object graph. How finely must a language track ownership to support both operations? We argue that ownership boundaries should follow the application’s need to release storage independently. In CoD, one owner can take responsibility for a graph with cycles and shared targets. The type system still checks which owner supports each borrow and what the borrower may do with the selected target. In our example, a call borrows from three graphs and returns a reference into the caller’s graph. A write through that reference still updates the original cell after the other two graphs retire.
+How many release obligations does a program need if it must reclaim each object as soon as the application is done with it? We study manually managed regions with ownership tracking. For a fixed set of objects and a family of executions, two objects may share a release obligation exactly when their required retirement events agree in every execution, provided that the representation permits the grouping. This gives a unique coarsest exact partition. We characterize when stored references make exact retirement impossible and derive a tight bound on the resulting excess retention. In CoD, a call can borrow from several regions while tying its result to one owner. Finally, we show why even exact retirement leaves fragmentation open. Two placements with the same peak payload and 1,000 MB free admit largest requests of 8 MB and 1,000 MB respectively.
 
-Individual allocations can be reused while their region stays live. Grouping also affects fragmentation. In a fixed-window calculation, grouping objects by retirement time increases the largest reusable span from 8 MB to 1,000 MB without changing the total number of free bytes. Grouping objects with different lifetimes can also be costly. Taking ownership of a workspace to preserve one small result retains the entire workspace.
+## From a stack of regions to ownership tracking
+
+Tofte and Talpin [1] infer allocation and deallocation for a stack of regions. Consider a service that opens timetable A, opens B, closes A and finally closes B. The two lifetimes overlap without nesting. On a single stack holding both regions, B blocks the release of A. Two independent holders can retire A as soon as its last reader finishes.
+
+Crary, Walker and Morrisett [2] showed how static capabilities can support nonlexical region lifetimes. Cyclone [3] combines programmer control over regions with static checks. Berger, Zorn and McKinley [4] measured the cost of retaining dead objects in regions and explored individual deallocation within them.
+
+CoD [5] continues this line of work with **manually managed regions and ownership tracking**. The programmer chooses which objects belong together and who holds the region. A holder releases a region it still owns on scope exit. A transfer passes that obligation to another holder. A borrow selects a target without acquiring the obligation or extending the region’s life.
+
+Once release order can follow the application, a design question remains. Which objects can share one obligation without delaying reclamation? We answer it for whole-region release, then separate the effects of grouping from those of address placement.
+
+<!-- page -->
 
 ## Start with the events that end a lifetime
 
-A useful test for grouping two objects is to ask when the application must be able to release one while keeping the other. Even one surviving result can keep the storage of an entire group in use.
+Fix a nonempty finite set of objects already allocated at a common observation point. Each allowed execution *s* specifies a retirement event *r(x, s)* for every object *x*. This is the first boundary at which the application requires the storage back. All required uses, including cleanup reads, finish by that boundary. Events within an execution are totally ordered. Several objects can retire at one event.
 
-A railway service runs through many timetable revisions. The engineer importing a revision knows when the decoded records can go away. The routing engineer knows when a search frontier can go away. The client decides how long to keep an itinerary. Those are three useful answers to “when can we reclaim this memory?” Each answer can cover thousands of allocations.
+A design fixes one partition of the objects across all executions. Each block is one region with one release obligation. We allow release at any designated boundary and exclude copying, migration, object-level reuse and other placement limits. A schedule is **safe** if it releases no object early and **exact** if it releases every object at its required event. The application observes these events as they occur. We count regions at the observation point, regardless of who later holds them.
 
-A region groups objects under one release responsibility. A call can read one owner's data, write another's and return a reference into the result. Each borrow remains bounded by its actual owner. A transfer can change who must release a region while keeping the graph intact. The application's choice of when to end that ownership determines how long the storage must remain available. The allocator determines what can be done with the space afterwards. [CoD v0.8.0 binding and access](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#binding-access-and-placement) · [Ownership transfer](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#payload-transfer-and-place-selection)
+### Theorem 1. The minimum number of regions
 
-A swarm region remains the responsibility of its original swarm when a child go process receives the binding at launch. Only ordinary regions can travel through compatible channels. [Swarm ownership and transfer](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Concurrency.md#ownership-and-transfer)
+Write *x ~ y* when *r(x, s) = r(y, s)* for every allowed execution *s*. In the absence of stored-edge constraints, an exact schedule exists for a partition if and only if every block lies in one equivalence class of *~*. The number of classes is the minimum number of regions. The classes form the unique coarsest exact partition.
 
-Consider one import followed by many searches with overlapping lifetimes. Each search reads a specific timetable revision. Its caller wants an itinerary after the frontier has been discarded. The application can give the following groups distinct actual owners.
+**Proof.** Equality in every execution is reflexive, symmetric and transitive. If a block contains two inequivalent objects, choose an execution in which one must retire first. Releasing at that event is early for the other. Releasing later misses the first deadline. Thus every exact partition refines the classes. Conversely, within a class every member has the same event in the current execution. Release the class at that event. This gives an exact schedule with one region per class. Splitting a class also works. Any different exact partition must split at least one class and hence uses more regions.
 
-| Group | What belongs together | When its storage can be reclaimed |
+### Why a single execution can mislead
+
+An import finishes at event 1. An audit may finish immediately or wait until event 3. An index always retires at event 3.
+
+| Object | Immediate audit | Delayed audit |
 | --- | --- | --- |
-| Import workspace | Decoded records and temporary links needed to validate this revision | Validation has finished and the importer has built the durable index. |
-| Timetable revision | Stations, routes, shared indexes and their internal links | The service retires this revision after its permitted readers have finished. Publication of its successor can happen earlier. |
-| Search frontier | Candidates, scores and scratch paths for one search | The search finishes or unwinds. |
-| Caller’s itinerary | Selected station keys, fares and the revision identifier needed to interpret them | The caller discards the result, possibly long after the search or revision ends. |
+| Import workspace | 1 | 1 |
+| Audit result | 1 | 3 |
+| Index | 3 | 3 |
 
-Releasing the frontier once retires its candidates and scratch paths. A shared station reached by many routes and a cycle in the route graph add no individual release decisions. One itinerary can survive many other searches, and a timetable can survive many itineraries. If the search owns one local region for both frontier and itinerary, it cannot return a `ref` to that itinerary across the region's retirement. To deliver the result, the program needs a destination with the caller's lifetime or an explicit transfer of the whole owner. Putting everything in a process-owned region would postpone reclamation until shutdown. The number of owners should follow the distinct retirement events the application actually needs.
+Each execution has only two distinct retirement events. The three rows differ, so any fixed exact design needs three regions. A design allowed to choose placement after learning the audit mode could use two. The order of those decisions matters.
 
-Several paths in a [directed graph admitting cycles (DCG)](https://github.com/e-wrks/cod-lang/blob/v0.8.0/docs/Glossary.md#dcg) may reach one target. Ordinary stored `ref` and `ptr` edges stay within one actual owner. Each stores an unsigned byte offset from that backing's base. Zero denotes absence for a nullable edge. A reference held outside the graph needs the actual owner as well as the selection. [Graph edges and backing movement](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement)
+<!-- page -->
 
-Across owners, the itinerary can carry station keys by value and resolve them against an explicitly selected revision. It can also copy the display names needed on a historical receipt. The key survives release of the old storage. The application defines how to handle a renamed or deleted station. [Cross-region relationships](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/GraphGrainedMemoryManagement.md#relationships-between-regions)
+## What a stored edge forces the program to keep
 
-## One call can use three owners and return a view into one
+In CoD an ordinary stored `ref` or non-null `ptr` must select a target in the same actual owner [5]. Draw an undirected edge for every pair that this rule requires to share a region in any allowed execution. Direction drops out because sharing an owner is symmetric. Include all executions because the partition is fixed. Assume these equalities are the only additional grouping constraints.
 
-Suppose the caller has an existing best fare of 85. The frontier has found a fare of 80, and the timetable sets a ceiling of 90. The helper below records the improvement directly in the caller's result. Assume all three cells are initialized.
+**Corollary.** Exact retirement is possible if and only if every connected component lies inside one class of Theorem 1. When possible, the minimum is unchanged.
 
-```cod
-func keep_lower_fare(ref best:UInt64 in Result, candidate:const UInt64 in Search,
-                     ceiling:const UInt64 in Timetable) -> ref UInt64 in Result
-    ∀[const owner Result, const owner Search, const owner Timetable] {
-    if (candidate <= ceiling && candidate < best) { best <- candidate }
-    return best
-}
-```
+**Proof.** Along any path the same-owner equalities compose. Every feasible partition therefore keeps each component intact. A path joining distinct classes contradicts Theorem 1. Conversely, if every component lies in one class, grouping by class respects every edge and achieves the bound. A cycle within a class adds no obligation. One edge across classes suffices to defeat exactness.
 
-The caller gets a view of its own cell, now holding 80. It can use the view after the frontier retires and, for this scalar result, after the timetable retires too. Returning `candidate` in place of `best` cannot satisfy this helper's `in Result` contract for independently acquired owners. Here both cells contain 80. Writing 81 through the returned reference after the search retires updates the caller’s original cell.
+### Theorem 2. The least excess retention
 
-Using the same owner parameter for two inputs requires the same actual owner. Distinct binders allow independently acquired owners and also permit the same owner where access allows it. A `const owner` supplies no allocation authority. Writing to the existing writable `best` cell needs none. [Declaration clauses](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Calls.md#declaration-and-call-clauses) · [Owner and target access](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#owner-constness-and-allocation)
+Fix an execution and assign increasing times to its distinct events. Let *t(x)* be the required retirement time and *w(x)* the positive payload size of *x*. For a component *C*, let *T(C)* be the latest *t(x)* among its members. Measure excess retention in byte-seconds, counting each payload from its required time to its actual release.
 
-## How 1 GB free can fail a 10 MB request
+Among all partitions that respect the edges and all safe schedules, the minimum excess retention is the sum of the following contributions, one per object *x*.
 
-The importer next needs a single, virtually contiguous 10 MB output buffer. Consider a backing allocator with a fixed 1,125 MB address window. It cannot grow, map the request elsewhere, or move live regions in this experiment. Use decimal units (1 GB = 1,000 MB), whole-MB aligned payloads and no header overhead. The two programs receive **the same domain allocations in the same order**. They differ in the region acquisitions made at the backing layer. Each region occupies one contiguous extent, and releasing its owner makes the entire extent immediately reusable in this model.
+**Excess for x** = *w(x)* × (*T(C)* − *t(x)*), where *C* contains *x*.
 
-1. For each of 125 route groups, produce 8 MB of temporary decoded data, then 1 MB of catalog data. Validation needs all decoded data until the end of the import. The catalog must remain available afterwards. At peak, both programs occupy all 1,125 MB.
-2. In the first program, each route group has its own 8 MB workspace region and 1 MB catalog region, acquired in that order from the backing allocator. At validation completion, release all 125 workspace owners and keep the 125 catalog owners. In the second, acquire one 1,000 MB workspace region and one 125 MB catalog region. Place the same domain data in their respective regions as it arrives. Release the single workspace owner at validation completion.
-3. Request the 10 MB buffer and observe what this allocator can supply.
+**Proof.** All members of *C* must remain together until its last required time. Each object therefore contributes at least the displayed quantity. Release each component as its own region at *T(C)*. This attains all lower bounds simultaneously, using the same partition in every execution. If two components have different latest events, merging them delays the earlier one. Its positive payload makes the increase strict. Components whose latest events agree in every execution can be merged at no cost in this model.
 
-| Placement for those requests | Reusable space after validation | Largest available span | 10 MB request |
-| --- | --- | --- | --- |
-| Separate region pair per route group, acquired in arrival order | 125 holes × 8 MB = 1,000 MB | 8 MB | Fails |
-| One workspace region and one catalog region for the import | One released workspace extent of 1,000 MB | 1,000 MB | Succeeds, leaving 990 MB in the extent |
+**Example.** A 1,000 MB workspace is no longer needed at second 1. A 1 MB audit record is needed until second 3. A workspace link to that record, needed only during the import, forces both into one region. The workspace incurs 1,000 × (3 − 1) = 2,000 MB-seconds of excess retention. Transferring the region leaves that cost unchanged. Writing the total through a temporary borrow instead of storing a link removes the constraint and permits separate retirement.
 
-In the first layout a whole live catalog region separates every adjacent pair of holes. Even an allocator that coalesces all neighboring free space has nothing to join. In the second, releasing one workspace owner returns a contiguous extent to the same backing allocator. The catalog stays readable in its own region. Both programs reclaim exclusively by retiring whole regions. Both have the same peak payload and free-byte total. The choice of domain boundaries changes the shape of the space available to the next request.
-
-This is external fragmentation in the address space available to the request. A contiguous virtual buffer can map to scattered physical pages. A process with room for another mapping might satisfy the request elsewhere. Distinguish the largest usable virtual span from total free bytes and record any fallback. [Virtual address spaces](https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces) · [Investigating memory issues](https://learn.microsoft.com/en-us/archive/msdn-magazine/2006/november/clr-inside-out-investigating-memory-issues)
-
-### What survives a level change?
-
-In *24: The Game* on the PS2, allocations made together often had different release times. Fragmentation could prevent allocation with about 1.5 MB still free. When the small heap filled, requests spilled into the main heap. End-of-level checks also flagged arrays that kept capacity after their contents shrank. [Steven Tattersall's account](https://clarets.org/steve/work/Memory%20debugging%20on%2024.html) explains why the team examined allocation histories at known points.
-
-A CoD developer can place level data in a distinct region and cap its total logical backing with `max_backing_size`. A request beyond that ceiling raises `RegionCapacityExceededError`. Handling it at the level allocation site lets the application identify the exhausted budget before choosing a fallback. A `capacity_hint` only guides reservation. Host allocation can fail below the ceiling. [Region options](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#region-construction-options) · [Allocation failures](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/BuiltinModules.md#standard-exceptions-and-output)
-
-To look for leaks, check which owners retired at successive level exits and whether capacity in the survivors stabilizes. A single load peak can hit the same ceiling as accumulated scratch allocations. Keeping every old level owner alive can exhaust the process while each stays inside its limit.
-
-## Which owner should carry an audit result?
-
-The service now wants an audit summary after an import finishes. Let W be the locally owned workspace and A a separately acquired result region held by the caller. An attempted implementation returns a `ref` to the summary in W and exits the scope that owns W. **The compiler must reject that escape.** The summary has no independent lifetime. Storing the same reference in a callback or a record would preserve its dependency on W. The borrowed reference cannot keep W alive.
-
-| What the audit requires | Structured ownership decision | What the caller may use |
-| --- | --- | --- |
-| Totals and station keys for a report | Construct the summary in A, or copy its eligible scalar fields into A while W is live. Release W at the end of the import. | A view into A, for as long as its actual owner remains live and accessible. |
-| Inspection of the original decoded graph | Transfer ownership of the whole workspace through an owning result, or keep W under a holder whose lifetime spans the inspection. | Views into the original graph under that live owner. The holder is responsible for the whole region and its eventual release. |
-
-These two interfaces give different costs. With a separately owned summary, the workspace can be reclaimed on schedule. With an owning graph result, the holder retains the entire backing of W until release, however few fields the auditor reads.[^owning-result] The old and new railway revisions likewise both require space while a replacement is constructed from a still-live original. A service sizing for this workload should budget for that overlap. In measurements of other region allocators, Berger, Zorn and McKinley found that keeping a region until the end of a phase can materially increase memory consumption. In CoD the design question is which owner the application chooses for each result. [*Reconsidering Custom Memory Allocation*](https://doi.org/10.1145/582419.582421)
-
-### When a resource outlives its container
-
-The [production widget plan](https://github.com/e-wrks/cod-lang/blob/930e1916d3daab008321770857a357c8f0985de6/design/ProductionWidgetOwnership.md#independent-backing-for-each-collection) illustrates a limit of grouping. An editor moved to a background dictionary must survive the closing of its panel. The panel releases its remaining subtree. Transferring the editor passes its one disposal obligation to the dictionary. Dropping an owning removal result instead disposes the editor.
-
-Under this plan, each `here_vector`, `here_set` or `here_dict` that the application constructs has its own backing. It can grow and release that backing independently of sibling collections and the graph holding editor state. They may share an allocator. A fixed-size lexical view follows the collection across growth without acquiring a cleanup obligation. On scope exit the owning collection disposes its remaining members before releasing its backing. The Application must remain live through disposal.[^widgets]
-
-## Coarse-grained ownership and fine-grained reuse
-
-What should the importer do with its 10 MB output buffer once the last reader has finished? The answer depends on who needs the space next.
-
-- **Release it with the rest of the work.** If the buffer and the other output data retire together, they can share a region.
-- **Reuse it within a live region.** If the importer regularly needs another buffer, it can offer the old storage to a reuse manager through `.spare`. A later request that fits can use those bytes. The region still holds the capacity.
-- **Release it independently.** A dedicated `own region` lets the importer return the buffer’s backing to the allocator while the catalog stays live. The importer can lend access while the buffer lives. An ordinary stored edge from another region cannot point into it. [Regional edges](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement)
-
-Several [reuse managers](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/BuiltinModules.md#manager-selection-and-field-policy) can serve one backing. Each manager’s persistent metadata and the storage it manages belong to the same actual owner. An allocating collection keeps its selected manager across growth, even if the root later names another. In the [native C experiment](../experiments/reuse/README.md#inputs-and-observations), one manager exhausted its pool while another could still allocate. Both shared a single backing allocation and release.
-
-**Which bytes may the manager repurpose?** A [deque pop](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/libraries/Collections.md#detached-deque-items-and-vector-slot-loans) detaches a link and returns a reference to a separate item slot. The next push may reuse the link while the caller still reads the item. The caller may offer the item separately once its uses end. The item type’s field policy determines which children to offer with it.[^reuse]
-
-A manager can record an offer in separate metadata or overwrite the old object with a free-list link. That first overwrite already constitutes [destructive reuse](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#fitting-and-reusing-storage). Under CoD v0.8.0 the author must ensure that no one subsequently accesses the displaced object through an old reference. Such an access has undefined behavior even if the region is still live.
-
-## A replacement with one observable boundary
-
-When the timetable editor [replaces the region held by `r`](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#replacing-an-occupied-region-owner), the old revision stays live while the editor reads its number to construct the next one. The editor needs a copy of that number to compute the difference after replacement.[^replacement]
-
-```cod
-region Revision { number:UInt64 }
-
-proc advance() -> UInt64 {
-    own region r:Revision <- make region { number <- 7:UInt64 }
-    ref prior:UInt64 in r = r.number
-    val saved <- prior
-
-    r <- make region Revision { number <- prior + 1 }
-
-    ref current:UInt64 in r = r.number
-    return current - saved
-}
-```
-
-On success, `advance()` returns 1. The right-hand side reads 7 through `prior`. Delivery into `r` releases the old region exactly once and installs the new region with number 8. The value in `saved` remains 7. Writing `return current - prior` instead would require a read from the retired region, so the compiler must reject it.
-
-If construction fails before delivery, the original region and its loans remain live because this right-hand side only borrows it. A call that consumes the original region during evaluation ends the caller’s ownership at call entry, even if the call later fails.
-
-<a id="what-a-future-checker-and-editor-should-explain"></a>
-
-The original region must remain live on every path reaching a read of `prior`. If just one branch replaces `r`, an unconditional read after the branches rejoin is invalid. The same rule applies when a [deferred call](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/ResultsAndCleanup.md#deferred-registration-and-execution) runs. Registering the call while `prior` is valid cannot extend the loan past replacement.
-
-## Follow the selection through a graph edit
-
-Two route edges in revision A can point at the same station. Both views stay valid while A is held and accessible, including while the editor builds B. Releasing A ends both dependencies. If the editor saved the station key by value, it can look up that key in B, accept a fresh selection on a unique match, or clear the selection if the station was removed. The same key or relative byte offset in both revisions says nothing about the lifetime of the old view. Publishing B elsewhere can leave a reader's independently acquired snapshot of the older revision live until that reader releases it.
+<!-- page -->
 
 ## Owner identity, target identity and representation
 
-| Operation | What happens to the original dependency |
-| --- | --- |
-| Grow private backing under the same owner | Stored offsets retain their meaning. Resolve the original selection through the current base. |
-| Transfer responsibility for the same live region to another local holder | The source owning name is consumed. A view can remain usable where the same actual region is still live and accessible under the transfer rules. |
-| Replace a region, including by a consuming resize | The old owner ends. Obtain new views from the replacement, even if the allocator reuses the numeric address. |
-| Copy an eligible scalar into a different live owner | The destination cell has its own lifetime. Its bits can remain useful after the original target has gone. |
+A transient borrow need not add an edge to the graph above. Suppose a helper borrows a writable fare in owner R, a candidate in S and a ceiling in T. It may copy the lower eligible price into the fare. Its contract promises a reference in R. Assume independent owners, no destructive reuse and a caller with continued write access to the fare in R after S and T retire.
 
-For a managed borrow, the [compiler design](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/OwnerRelativeReferences.md#layout-belongs-to-the-selected-target) keeps the actual owner, byte offset and physical layout together. If a later argument grows the backing, the first argument still designates the field selected earlier. Resolve its address only for the immediate access. A callback borrowing a live slot sees a later rebind. A saved selection continues to designate the original target and observes later writes to it. Neither can extend the target’s lifetime. These obligations apply independently of [the pre-2.0 restriction on escape analysis](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ProductionCompilerRoadmap.md#deciding-how-much-analysis-to-implement). [Preparing a selection](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/OwnerRelativeReferences.md#no-early-address-preparation) · [Live lexical access](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Calls.md#direct-lexical-access)
+**Claim.** Returning the original fare selection preserves the caller’s ability to update that cell after the call. Returning the candidate cannot implement this contract for all permitted calls.
 
-[Local same-region transfer](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/RegionalOwnership.md#local-view-validity-after-ownership-transfer) · [Consuming resize](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement)
+**Proof.** The first selection depends only on R. Writing its scalar value changes neither the owner nor the selected cell. In the second case, take S distinct from R and retire S before the caller’s next write. The candidate selection has lost its owner. Equal prices and even equal byte offsets cannot establish the required identity. Granting write access to the candidate does not change this counterexample. Even within R, returning a different cell of equal value would violate the stronger promise to update the original fare.
 
-### Mixing 32-bit and 64-bit links in one program
+## How 1 GB free can fail a 10 MB request
 
-The timetable can keep compact 32-bit pointers even when the frontier needs 64-bit links. CoD gives each graph its own width at construction. The same call can traverse both graphs.
+Exact retirement leaves the order of extents in virtual memory undetermined. Consider *n* groups, each producing *t* temporary bytes and then *c* retained bytes. All three parameters are positive integers. All temporary data retire at validation, all retained data later. A fixed window of *n(t + c)* bytes holds just these payloads. Assume byte alignment, no headers, immediate coalescing of adjacent free space, no relocation, no growth and no fallback.
 
-V8 [added pointer compression](https://v8.dev/blog/v8-release-80) to represent tagged heap values in 32 bits on 64-bit systems. The team [measured](https://v8.dev/blog/pointer-compression#results) up to 43% less V8 heap memory and up to 20% less desktop renderer memory in browsing tests. Link width affects only part of a process. Even within an object, padding can absorb the saving, as the [Oilpan team](https://v8.dev/blog/oilpan-pointer-compression) observed in Blink.
+**Proposition.** For the two placements below, a contiguous request of *b* bytes fits the grouped layout and fails in arrival order exactly when *t* < *b* ≤ *nt*.
 
-The [CoD comparison workload](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/workloads/level-2/knowhow/ConditionalOwners.cod) compares a parcel from one region with a weight limit from another, then swaps the regions’ widths. The first and rebuilt booters at [a11b07f](https://github.com/e-wrks/cod-seed/commit/a11b07f1c5dc340d33bdd56b2e7dfdded577753e) printed `41 42 43` for each direction. Their emitted code shows why the [two records](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/workloads/level-2/knowhow/capabilities/Capacity.cod) benefit differently.
+**Proof.** In arrival order, give each group two consecutive regions, temporary first. At validation every free interval has length *t* and a live block of length *c* separates adjacent holes. Instead reserve one contiguous region per retirement class and place the same payloads in them as they arrive. Releasing the temporary region yields one interval of length *nt*. Both layouts release exactly *nt* bytes on time. Comparing the two maxima gives the claim.
 
-| Record in the comparison | 32-bit graph | 64-bit graph |
-| --- | --- | --- |
-| `Parcel` with two links followed by `UInt64` | 16 bytes, value at byte 8 | 24 bytes, value at byte 16 |
-| `Limit` with `UInt64` followed by one link | 16 bytes including padding | 16 bytes |
+With decimal units and 125 groups of 8 MB temporary and 1 MB retained data, both layouts peak at 1,125 MB and free 1,000 MB. Only the second admits 10 MB. Equally, placing the 125 temporary regions side by side would yield the same span after coalescing. The reduction in owner count alone cannot explain the gain.
 
-These are record reservations in the generated code for this build. Reading the weight at one fixed offset would fail in one run. The reader uses the parcel owner’s width.
+<!-- page -->
 
-An intrinsic region defaults to 32-bit links. `make region(64:UInt64 -> ptr_bits) { ... }` selects wider links for that instance. The 32-bit limit is 2³² bytes **per backing**, including the header, roots, padding and data. Growth never widens existing edges. Growing beyond that limit requires constructing a wider graph. Lexical graphs choose their width separately. Scalar and array index types keep their declared widths. [Region construction](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#region-construction-options) · [Graph layout](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement)
+## Scope of the results
 
-### What a saved fare action must retain
+The partition theorem concerns a fixed population and a fixed representation. A program that learns a result’s lifetime before allocating it can choose a different partition. A program that can copy a result, replace an edge with a key or recycle an individual slot changes the constraints. The byte-seconds bound omits allocation headers, reserved capacity and the cost of maintaining additional regions.
 
-Run the fare helper as the last step of a saved search. It returns a reference to the caller’s result cell. At that point both the frontier cell and the result cell contain 80. Retiring the frontier distinguishes a receiver that kept the selected result from one that kept the candidate. A correct composition preserves the result owner and its original selection through forwarding. The receiver may live in a separate plan owner and take all three live roles as invocation arguments. Storing a cross-owner edge in the plan would violate the graph contract.
-
-Changing the result after the search distinguishes the returned loan from an independent fare value. If the plan lives in a graph, executable identity is stored by tag. Resolving that tag selects code. The invocation still has to supply the actual live owner for each borrowed input. [Executable identity](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#executable-identity-in-graph-nodes) · [Action receivers and image-local types](https://github.com/e-wrks/cod-effects/blob/8dd14fcd6d571993f6d51d3a8c7ef389eee37f28/applications/monad/protocol.md#image-local-type-references-across-two-cfe-executables)
-
-## Whole-graph relocation
-
-A local ownership transfer changes who must release the graph. Relocation changes its base address. CoD can move a timetable as a unit because each ordinary edge stores a byte offset into the same backing. If two routes reach a shared station at byte offset `d`, each stores `d`. At a different base both resolve to `new_base + d`. Shared targets and cycles survive without rewriting a single edge. This works when the [whole layout moves intact](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement). Moving the station alone would change its offset.
-
-The [native C model](../experiments/reuse/representation/README.md#relocation-and-metadata) copied the used portion of a 4 KiB image to a different address and recovered both reuse managers. The free lists retained their order, and an array in use still held 42.
-
-### Reopening a timetable from a DBMR
-
-The importer can build a timetable once and [publish](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#publishing-a-private-graph) the completed index as an immutable **disk-backed memory region (DBMR)**. After a restart, the routing service can map that version for reading and traverse the existing index. Each route already points to its stations, so the service can skip allocating stations and reconstructing the links between them.
-
-Two services can map the same file at different addresses. Each [open](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#dbmr-acquisition-modes) uses the correct link width, validates the image against the expected schema and gives the reader its own mapping and owner. A search can finish on revision A while new searches open B under a fresh name. Closing one mapping ends that reader’s loans. Other readers can finish independently.
-
-An unchanged offset can still lead a reader to misinterpret a field if the layout changes. The [compiler’s DBMR workload](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/workloads/level-2/declaration-identities/README.md#open-a-saved-desk) checks reopening at both link widths and rejects a change that swaps two fields while preserving both the record size and the type identity.
-
-### Sending a batch of searches in a network packet region
-
-A coordinator can send a batch of searches to a worker that already has the timetable. The **packet region** can contain several requests that point to one list of stations closed for maintenance. The sender includes the list once. Station keys and a revision identifier let the worker consult its local index, so the timetable itself can stay off the network.
-
-Under the [typed `chan` contract](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Concurrency.md#typed-messages), the packet is a self-contained ordinary region. The [network design](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/ActorChannels.md#regional-transport-over-akcp) lets its bytes arrive in many pieces.[^packet] The receiving Actor sees the complete validated region or nothing from that transmission. With compatible layouts, the worker follows each request’s offset from the received image’s base to the same list. It can release the entire batch after processing and keep the mapped timetable for the next batch.
-
-Relocation saves the receiver the work of rebuilding these links. [Packet framing and layout agreement](https://github.com/e-wrks/cod-lang/blob/v0.8.0/design/DomainLanguageDesign.md#dl-04) remain open design questions. The in-memory relocation experiment leaves network I/O, copying between hosts and validation costs unmeasured. An application that needs confirmation of delivery must also arrange a reply.
-
-## Ownership granularity in Rust and CoD
-
-A timetable editor compares two versions of a station and prepares to retire revision A. If a route in revision B still needs the station from A, how much of A must survive?
-
-Rust gives the programmer several choices. At the scale of one record, a caller can [move out an eligible field](https://doc.rust-lang.org/rust-by-example/scope/move/partial_move.html) and keep it after the remaining fields drop. At the scale of a compilation, the [Rust compiler](https://rustc-dev-guide.rust-lang.org/memory.html) groups interned types in long-lived arenas. The table uses [`typed-arena` 2.0.2](https://docs.rs/typed-arena/2.0.2/typed_arena/) as one concrete arena design.
-
-| Question | Rust with `Box` or `Rc` | Rust with `typed-arena` | CoD regional graph |
-| --- | --- | --- | --- |
-| Who owns a node? | One [`Box`](https://doc.rust-lang.org/std/boxed/index.html) or a set of strong [`Rc`](https://doc.rust-lang.org/std/rc/) pointers | An arena of nodes of one type | A region that can hold many node types |
-| What triggers reclamation? | Dropping the box or the last strong `Rc` drops the value. | Dropping the arena destroys its remaining values. | Releasing the region returns the backing. [Reuse](#coarse-grained-ownership-and-fine-grained-reuse) can happen earlier. |
-| What happens to cycles? | Strong `Rc` cycles retain values. A `Weak` link can break the cycle. | Borrowed links can form cycles within the arena. | Cyclic links add no release obligations. |
-| How do nodes share a lifetime? | An enclosing value can [drop its owned fields](https://doc.rust-lang.org/reference/destructors.html) together. | The arena bounds the lifetime of all its nodes. | The graph retires as a unit. A [local transfer](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#payload-transfer-and-place-selection) passes responsibility for release to the new holder. |
-| What proves a common owner? | A shared lifetime can cover distinct allocations. | Two `&'a T` references can come from different arenas. | Repeating `in O` requires the same actual owner. |
-| Can growth move existing nodes? | Allocating another box leaves existing nodes in place. | [New chunks](https://docs.rs/typed-arena/2.0.2/src/typed_arena/lib.rs.html#550-562) leave earlier nodes in place. | Private backing can move while stored offsets stay valid. |
-| Can the [whole graph relocate](#whole-graph-relocation)? | No built-in relocation. Libraries such as [`rkyv`](https://rkyv.org/architecture/relative-pointers.html) provide relative links in an archive. | No built-in relocation. One option is to store node indices in an [`rkyv` archive](#query-ergonomics-with-rkyv-and-cod). | The live graph already has relocatable links for DBMRs and compatible packet regions. |
-| How wide are links? | A box pointing to a sized node occupies one pointer. | References to sized nodes have [the platform’s pointer width](https://doc.rust-lang.org/reference/type-layout.html). | Each region selects [32- or 64-bit offsets](#mixing-32-bit-and-64-bit-links-in-one-program). |
-
-**Comparing the stations.** Rust can give both inputs a [common borrow lifetime](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html) covering the call. In CoD, the comparison can take independent owner parameters. Repeating an [owner parameter](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Storage.md#binding-access-and-placement) would rule out this call when A and B occupy distinct regions.
-
-**Keeping the station.** If the station is independently owned through `Rc`, the route can clone that pointer. The station and anything it owns survive. The editor can release the rest of A. A reference borrowed from A’s arena cannot serve the route after the arena is dropped. In CoD, an ordinary [stored edge](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#graph-edges-and-backing-movement) in B must already select a target in B, even while A is live. The editor can resolve a key in B or copy the historical details it needs. Continued access to the original station requires keeping its region live.
-
-**Choosing compact links.** Rust’s [`petgraph::Graph`](https://docs.rs/petgraph/0.8.3/petgraph/graph/struct.Graph.html#graph-indices) uses `u32` indices by default and offers `usize` for larger graphs. The index type is part of the graph type. CoD selects the byte offset width at region construction. Two instances of the same schema can therefore use different link widths in one call.
-
-### Query ergonomics with rkyv and CoD
-
-Consider the [catalog workload](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/workloads/level-2/native-saved-catalog-rows.cod). A query follows a row’s link to an array and reads its length. Can the importer and a later reader use the same query?
-
-**Rust with `rkyv`.** In the [standard derive example](https://docs.rs/rkyv/0.8.18/rkyv/fn.access.html), the writer derives `Archive` and `Serialize` and produces bytes with `to_bytes`. The reader uses `access` to validate and borrow the archived value directly. A corresponding `Row` would normally have a distinct [archived representation](https://rkyv.org/architecture/archive.html), `ArchivedRow`. The reader can inspect its fields without rebuilding a native row. To share a query written for `&Row`, the author can factor the operations it needs into a trait implemented by both types.
-
-**CoD with a DBMR.** The importer builds the row directly in the region’s relocatable layout. A readonly helper taking `ref row:const Row in O` under `const owner O` can read `row.rows.size` in both calls. Before publication the caller lends `draft.current`. After reopening it lends `opened.current`. The declared row type stays the same. Each call supplies its own actual owner and lifetime.
-
-The separate archive type lets a Rust author choose a representation tailored to readers. [`rkyv` 0.8.18](https://docs.rs/rkyv/0.8.18/rkyv/) supports shared pointers and defaults to acyclic structures. CoD accommodates cycles directly within one region. The convenience of a common row type depends on layout compatibility. If the layout changes incompatibly, a [migration](https://github.com/e-wrks/cod-lang/blob/v0.8.0/spec/Regions.md#migrating-a-dbmr-between-stable-branches) can read the old schema and publish a new image.[^migration]
-
-## How to evaluate a long-running service
-
-Replay the same sequence of imports, searches, overlapping readers and buffer requests with the same capacity budget. First run the fixed-window fixture above. Then compare the deployment allocator under its normal mapping and fallback policies with an implementation that steers allocations by domain owner. Include early reader completion, an audit with its own result owner, an audit that explicitly receives the whole graph owner, and a refresh that overlaps a still-live revision. Check that both implementations return the same itineraries. Separately check that returning a workspace `ref` beyond its owner's lifetime is rejected.
-
-Record total reusable bytes **and** the largest aligned span usable by the requesting allocator just before each large request. Count failed requests and successful fallbacks. Also measure capacity held by explicitly live regions after the application stops using part of their contents, peak reserved and committed memory, resident set size and allocation/retirement latency over repeated revisions. Count the live owners at each retirement point. A manager may cache a released extent without returning pages to the operating system. Track retained storage and process footprint separately.
-
-The two layouts in the [fixed-window calculation](#how-1-gb-free-can-fail-a-10-mb-request) can be reproduced by marking one cell per MB, assigning each cell its actual region, releasing the specified workspace owners as whole units, and counting adjacent free cells. That calculation checks the example's geometry. Evidence for a production CoD benefit must also show that the backing allocator honors the grouping, that the domain's retention events recur in real traces, and that fragmentation relief is worth any extra space held by long-lived owners.
-
-## Future work
-
-Can CoD statically check [destructive reuse](#coarse-grained-ownership-and-fine-grained-reuse) while preserving coarse-grained ownership for ordinary graphs? One direction is to give each eligible allocation an affine permission to offer its storage for reuse. The program could exercise that permission once or leave reclamation to the region. Even a single offer can be premature. A sound checker would also have to rule out later access to the displaced object through any alias, including a lexical reference saved for a deferred call.
+The borrow argument uses the owner and access rules of CoD [5]. It establishes one interface obligation under those rules. It leaves the soundness of a complete implementation and the safety of destructive reuse through arbitrary aliases open.
 
 ## Conclusion
 
-**The unit of release can be much larger than the unit of access.** A thousand new links among objects that retire together add no new release obligations. A single result that must outlive those objects can justify a separate owner.
+The coarsest exact ownership boundary groups objects whose retirement events coincide in every allowed execution. A required same-owner path across that boundary forces a delay. The latest event in each connected component gives both a lower bound on the delay and a schedule attaining it.
 
-At an interface, ask what the caller will still need after the operation ends. A caller that needs only a summary can supply a destination for it and let the workspace retire. A caller that needs to traverse the original graph must keep its owner live. Borrowing a reference into the graph grants access to a particular target without extending the graph’s lifetime.
+This explains why an interface can borrow individual cells while a single owner governs an entire cyclic graph. It also separates two costs. The retirement schedule determines which payloads must remain live. Address placement determines whether the next contiguous request fits. The effect of either choice on a running service requires workload and allocator measurements.
 
-An ownership boundary also gives the program a place to choose a link width or set a capacity limit. Within that boundary, a manager can recycle individual allocations. The program must still establish when the last use of each displaced object has ended. In the CoD implementation we examined, one call used graphs with 32-bit and 64-bit links together. Narrower links reduced one record from 24 bytes to 16. Padding kept the other at 16 bytes in both layouts.
+## References
 
-Whether a particular grouping saves memory in a long-running service remains an empirical question. At each retirement event, measure how much contiguous space the next request can use and how much storage the surviving owners retain for data the application no longer needs.
+[1] Mads Tofte and Jean-Pierre Talpin. [Region-Based Memory Management](https://www.sciencedirect.com/science/article/pii/S0890540196926139). *Information and Computation* 132(2), 109–176, 1997. [doi:10.1006/inco.1996.2613](https://doi.org/10.1006/inco.1996.2613).
 
-[^owning-result]: **Returning a region.** The [compiler profile at `cod-seed` a11b07f](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/booter/docs/CompilerPipeline.md#bounded-regional-array-fit) covers transfer to a fresh local holder and selected consuming calls. Returning the workspace as an owning result falls outside that profile.
+[2] Karl Crary, David Walker and Greg Morrisett. [Typed Memory Management in a Calculus of Capabilities](https://www.cs.cornell.edu/talc/papers/capabilities.pdf). *ACM Symposium on Principles of Programming Languages*, 262–275, 1999. [doi:10.1145/292540.292564](https://doi.org/10.1145/292540.292564).
 
-[^widgets]: **Lexical resource collections.** The [widget plan](https://github.com/e-wrks/cod-lang/blob/930e1916d3daab008321770857a357c8f0985de6/design/ProductionWidgetOwnership.md) targets the production compiler and libraries. It adds no syntax to CoD v0.8.0 and excludes the seed and booter.
+[3] Dan Grossman, Greg Morrisett, Trevor Jim, Michael Hicks, Yanling Wang and James Cheney. [Region-Based Memory Management in Cyclone](https://web.eecs.umich.edu/~bchandra/courses/papers/Grossman_Cyclone.pdf). *ACM SIGPLAN Conference on Programming Language Design and Implementation*, 282–293, 2002.
 
-[^reuse]: **Reuse policies.** The [bootstrap workloads](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/BackingAndConstruction.md#implementation-and-limits) cover manager rebinding and reuse of detached deque links. The [booter profile](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/booter/docs/CompilerPipeline.md#bounded-regional-array-fit) leaves general recursive traversal by `.spare` open.
+[4] Emery D. Berger, Benjamin G. Zorn and Kathryn S. McKinley. [Reconsidering Custom Memory Allocation](https://doi.org/10.1145/582419.582421). *ACM SIGPLAN Conference on Object-Oriented Programming, Systems, Languages, and Applications*, 2002. doi:10.1145/582419.582421.
 
-[^replacement]: **Replacing a live region.** Both booters at [`cod-seed` a11b07f](https://github.com/e-wrks/cod-seed/commit/a11b07f1c5dc340d33bdd56b2e7dfdded577753e) rejected the valid `advance()` at `r <-` as unsupported. That result says nothing about detecting a later use of `prior`. A control using two separate holders returned 1 with both regions live, verifying only the arithmetic. The [compiler design](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/BackingAndConstruction.md#checking-a-change-of-holder) distinguishes replacing the region from transferring the same region to another holder.
+[5] EvtWorks. [CoD language specification, v0.8.3](https://github.com/e-wrks/cod-lang/tree/v0.8.3/spec). [Binding and access](https://github.com/e-wrks/cod-lang/blob/v0.8.3/spec/Storage.md#binding-access-and-placement), [ownership transfer](https://github.com/e-wrks/cod-lang/blob/v0.8.3/spec/Storage.md#payload-transfer-and-place-selection) and [graph layout](https://github.com/e-wrks/cod-lang/blob/v0.8.3/spec/Regions.md#graph-edges-and-backing-movement).
 
-[^packet]: **Packet regions.** Swarm execution and typed network channels belong to the [production compiler plan](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/BootstrapAndProduction.md#agreed-production-direction). The network transport remains open. The examples here establish no network performance result.
+### Use of generative AI
 
-[^migration]: **DBMR migration.** The [bootstrap reader](https://github.com/e-wrks/cod-seed/blob/a11b07f1c5dc340d33bdd56b2e7dfdded577753e/design/StoredGraphs.md#implementation-and-limits) checks compatible layouts and selected saved actions. Resolving two stable branches in one migration program is production toolchain work.
+OpenAI Codex assisted with the literature search, drafting and revising the arguments and proofs, checking examples, and typesetting.
+
+<!-- repository navigation -->
+
+<a id="coarse-grained-ownership-and-fine-grained-reuse"></a>
+<a id="what-survives-a-level-change"></a>
+<a id="when-a-resource-outlives-its-container"></a>
+<a id="mixing-32-bit-and-64-bit-links-in-one-program"></a>
+<a id="whole-graph-relocation"></a>
+<a id="what-a-future-checker-and-editor-should-explain"></a>
+
+**Companion guide.** [Managing Memory with Regions in CoD](../docs/ManagingMemory.md) covers [returning a reference](../docs/ManagingMemory.md#which-owner-supports-the-returned-reference), [replacement](../docs/ManagingMemory.md#replace-a-revision-without-saving-a-stale-loan), [reuse](../docs/ManagingMemory.md#coarse-grained-ownership-and-fine-grained-reuse), [level changes](../docs/ManagingMemory.md#what-survives-a-level-change), [resource ownership](../docs/ManagingMemory.md#when-a-resource-outlives-its-container), [link widths](../docs/ManagingMemory.md#mixing-32-bit-and-64-bit-links-in-one-program) and [relocation](../docs/ManagingMemory.md#whole-graph-relocation).
